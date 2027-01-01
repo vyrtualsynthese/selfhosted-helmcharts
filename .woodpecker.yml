@@ -1,0 +1,108 @@
+# Woodpecker CI configuration for selfhosted-helmcharts.
+#
+# This replaces the GitHub Actions workflows that used to live in
+# .github/workflows/:
+#   release.yml   -> release          (push to main)
+#   labels.yml    -> sync-labels      (push to main, .github/labels.yml changed)
+#   pr-labels.yml -> verify-pr-label  (pull_request / pull_request_metadata)
+#   stale.yml     -> stale            (cron job named "stale", or manual)
+#   lock.yml      -> lock             (cron job named "lock", or manual)
+#
+# The repository secret `github_token` must be set in Woodpecker for the
+# `push`, `cron` and `manual` events. It needs contents:write (release and
+# gh-pages push), issues:write and pull_requests:write (labels, stale, lock).
+
+when:
+  - event: push
+    branch: main
+  - event: pull_request
+  - event: pull_request_metadata
+  - event: cron
+  - event: manual
+
+clone:
+  - name: git
+    image: woodpeckerci/plugin-git
+    settings:
+      # The chart releaser needs tags and full history, like fetch-depth: 0.
+      partial: false
+      depth: 0
+      tags: true
+
+steps:
+  - name: release
+    image: alpine:3.20
+    when:
+      - event: push
+        branch: main
+    environment:
+      CR_TOKEN:
+        from_secret: github_token
+      HELM_VERSION: v3.22.2
+      CR_VERSION: v1.6.1
+    commands:
+      - apk add --no-cache bash ca-certificates curl git tar gzip
+      - |
+        arch="$$(uname -m)"
+        case "$$arch" in
+          x86_64) arch=amd64 ;;
+          aarch64|arm64) arch=arm64 ;;
+          *) echo "unsupported architecture: $$arch" >&2; exit 1 ;;
+        esac
+        curl -fsSL "https://get.helm.sh/helm-$${HELM_VERSION}-linux-$${arch}.tar.gz" | tar -xz -C /tmp
+        install -m 0755 "/tmp/linux-$${arch}/helm" /usr/local/bin/helm
+        curl -fsSL "https://github.com/helm/chart-releaser/releases/download/$${CR_VERSION}/chart-releaser_$${CR_VERSION#v}_linux_$${arch}.tar.gz" | tar -xz -C /usr/local/bin cr
+        helm version --short
+        cr version
+      - git config user.name "$${CI_COMMIT_AUTHOR:-woodpecker-ci}"
+      - git config user.email "$${CI_COMMIT_AUTHOR_EMAIL:-woodpecker-ci@ashudev.com}"
+      - helm repo add firefly-iii https://firefly-iii.github.io/kubernetes/
+      - helm repo add selfhosted-helmcharts https://vyrtualsynthese.github.io/selfhosted-helmcharts/
+      - bash ci/release_charts.sh
+
+  - name: sync-labels
+    image: python:3.12-alpine
+    when:
+      - event: push
+        branch: main
+        path:
+          include:
+            - .github/labels.yml
+    environment:
+      GITHUB_TOKEN:
+        from_secret: github_token
+    commands:
+      - pip install --no-cache-dir pyyaml
+      - python3 ci/sync_labels.py .github/labels.yml
+
+  - name: verify-pr-label
+    image: python:3.12-alpine
+    when:
+      - event: pull_request
+      - event: pull_request_metadata
+    commands:
+      - python3 ci/verify_pr_label.py
+
+  - name: stale
+    image: python:3.12-alpine
+    when:
+      - event: cron
+        cron: stale
+      - event: manual
+    environment:
+      GITHUB_TOKEN:
+        from_secret: github_token
+    commands:
+      - python3 ci/stale.py
+
+  - name: lock
+    image: python:3.12-alpine
+    when:
+      - event: cron
+        cron: lock
+      - event: manual
+    environment:
+      GITHUB_TOKEN:
+        from_secret: github_token
+    commands:
+      - python3 ci/lock_threads.py
